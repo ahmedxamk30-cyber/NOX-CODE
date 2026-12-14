@@ -38,7 +38,8 @@ const DATA_FILE =
     process.env.NOX_PROTECTION_FILE ||
     path.join(__dirname, '..', 'data', 'protection.json')
 
-const MAX_WARNINGS = 3
+const MAX_WARNINGS = 5
+const WARN_WINDOW = 48 * 60 * 60 * 1000 // العدّاد بيتصفّر بعد ٤٨ ساعة من أول تحذير
 const META_TTL = Number(process.env.NOX_PROTECTION_META_TTL || 60 * 1000)
 const PANEL_TTL = 5 * 60 * 1000
 const NOT_ADMIN_TTL = 10 * 60 * 1000
@@ -98,11 +99,40 @@ const sameJid = (a, b) => {
     return !!first && first === second
 }
 
+const DEFAULT_WORDS = [
+    'كسم',
+    'كسمك',
+    'كس',
+    'زب',
+    'زبي',
+    'نيك',
+    'النيك',
+    'ينيك',
+    'متناك',
+    'متناكه',
+    'شرموط',
+    'شرموطه',
+    'عرص',
+    'معرص',
+    'معرصه',
+    'قحبه',
+    'خول',
+    'طيز',
+    'زاني',
+    'خرا',
+    'مطوه',
+    'لبوه',
+    'عاهر',
+    'منيك',
+    'منيكه'
+]
+
 // ---------- الحالة على القرص ----------
 
 const emptyGroup = () => ({
     rules: RULES.reduce((all, rule) => ({ ...all, [rule.key]: false }), {}),
-    words: [],
+    words: [...DEFAULT_WORDS],
+    seeded: true,
     warnings: {},
     panelAt: 0,
     meta: null,
@@ -143,6 +173,16 @@ function groupState(state, chat) {
     if (!group.rules) group.rules = emptyGroup().rules
     if (!Array.isArray(group.words)) group.words = []
     if (!group.warnings) group.warnings = {}
+
+    if (group.seeded !== true) {
+        for (const word of DEFAULT_WORDS) {
+            if (!group.words.some((item) => cleanWord(item) === cleanWord(word))) {
+                group.words.push(word)
+            }
+        }
+
+        group.seeded = true
+    }
 
     return group
 }
@@ -219,7 +259,7 @@ const hasBannedWord = (body, words) => {
 
         const flexible = target
             .split(' ')
-            .map((part) => 'ال?' + escapeRegex(part))
+            .map((part) => '(?:ال)?' + escapeRegex(part))
             .join('\\s+')
 
         const pattern = new RegExp(
@@ -317,12 +357,54 @@ const panelText = (group) => {
 
 // ---------- تنفيذ القواعد ----------
 
+const remainingTime = (ms) => {
+    const hours = Math.floor(ms / (60 * 60 * 1000))
+    const minutes = Math.floor((ms % (60 * 60 * 1000)) / (60 * 1000))
+
+    if (hours >= 1) return hours + ' ساعة' + (minutes ? ' و' + minutes + ' دقيقة' : '')
+
+    return Math.max(minutes, 1) + ' دقيقة'
+}
+
+const resetLabel = (resetAt) => {
+    const when = new Date(resetAt).toLocaleString('ar-EG', {
+        timeZone: process.env.NOX_TZ || 'Africa/Cairo',
+        dateStyle: 'short',
+        timeStyle: 'short'
+    })
+
+    return 'بعد ' + remainingTime(resetAt - Date.now()) + ' (' + when + ')'
+}
+
 async function punish(sock, chat, msg, sender, group, state, reason) {
     const senderKey = sender
+    const now = Date.now()
 
-    group.warnings[senderKey] = (group.warnings[senderKey] || 0) + 1
+    let entry = group.warnings[senderKey]
 
-    const count = group.warnings[senderKey]
+    // توافق مع الشكل القديم (كان رقم لوحده)
+    if (typeof entry === 'number') {
+        entry = { count: entry, firstAt: now, lastAt: now }
+    }
+
+    if (!entry || typeof entry !== 'object') {
+        entry = { count: 0, firstAt: now, lastAt: now }
+    }
+
+    if (!entry.firstAt) entry.firstAt = now
+
+    // نافذة ثابتة: العدّاد بيتصفّر بعد ٤٨ ساعة من أول تحذير
+    if (now - entry.firstAt >= WARN_WINDOW) {
+        entry = { count: 0, firstAt: now, lastAt: now }
+    }
+
+    entry.count += 1
+    entry.lastAt = now
+
+    group.warnings[senderKey] = entry
+
+    const count = entry.count
+    const resetAt = entry.firstAt + WARN_WINDOW
 
     saveState(state)
 
@@ -342,7 +424,7 @@ async function punish(sock, chat, msg, sender, group, state, reason) {
             return sock.sendMessage(chat, {
                 text:
                     '🚷 تم إخراج @' + number(sender) + ' من المجموعة.\n' +
-                    '📌 السبب: ' + reason + ' (٣ تحذيرات).',
+                    '📌 السبب: ' + reason + ' (' + MAX_WARNINGS + ' تحذيرات).',
                 mentions: [sender]
             })
         } catch (error) {
@@ -365,8 +447,9 @@ async function punish(sock, chat, msg, sender, group, state, reason) {
         chat,
         '⚠ تحذير لـ @' + number(sender) + '\n' +
             '📌 السبب: ' + reason + '\n' +
-            '📊 المخالفة: ' + count + '/' + MAX_WARNINGS + '\n' +
-            '👢 المخالفة الثالثة = طرد من المجموعة.',
+            '📊 التحذير: ' + count + '/' + MAX_WARNINGS + '\n' +
+            '⏳ هيتصفّر العدّاد: ' + resetLabel(resetAt) + '\n' +
+            '👢 التحذير الخامس = طرد من المجموعة.',
         msg,
         [sender]
     )
@@ -669,4 +752,4 @@ module.exports = {
             return reply(sock, chat, '❌ حصلت مشكلة: ' + (error.message || error), msg)
         }
     }
-        }
+}

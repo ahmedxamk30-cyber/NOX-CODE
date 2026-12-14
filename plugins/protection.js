@@ -285,9 +285,17 @@ async function groupMeta(sock, chat, group, state) {
         const participants = metadata?.participants || []
         const botJid = sock.user?.id || sock.user?.jid || sock.user?.lid || ''
 
-        const admins = participants
-            .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
-            .map((p) => number(p.id || p.jid || p.lid))
+        const admins = []
+
+        for (const participant of participants) {
+            if (participant.admin !== 'admin' && participant.admin !== 'superadmin') continue
+
+            for (const field of [participant.id, participant.jid, participant.lid, participant.phoneNumber]) {
+                const value = number(field)
+
+                if (value && !admins.includes(value)) admins.push(value)
+            }
+        }
 
         const bot = participants.find(
             (p) => sameJid(p.id, botJid) || sameJid(p.jid, botJid) || sameJid(p.lid, botJid)
@@ -310,10 +318,12 @@ async function groupMeta(sock, chat, group, state) {
     }
 }
 
-const isAdmin = (meta, jid) => {
-    const target = number(jid)
+// بيقبل رقم واحد أو أكتر (عشان LID والرقم العادي مع بعض)
+const isAdmin = (meta, value) => {
+    const list = Array.isArray(value) ? value : [number(value)]
+    const admins = meta.admins || []
 
-    return !!target && (meta.admins || []).includes(target)
+    return list.some((item) => !!item && admins.includes(item))
 }
 
 // ---------- الرسايل ----------
@@ -484,7 +494,11 @@ async function check(sock, msg) {
 
     const meta = await groupMeta(sock, chat, group, state)
 
-    if (isAdmin(meta, sender)) return false
+    const senderNumbers = msg.senderNumbers?.length
+        ? msg.senderNumbers
+        : [number(sender)]
+
+    if (isAdmin(meta, senderNumbers)) return false
 
     if (!meta.botAdmin) {
         const now = Date.now()
@@ -623,7 +637,13 @@ async function requireAdmin(sock, chat, msg, group, state) {
     const meta = await groupMeta(sock, chat, group, state)
     const sender = senderOf(msg)
 
-    if (isOwner(sender) || isAdmin(meta, sender) || isEliteNumber(number(sender))) {
+    const senderNumbers = msg.senderNumbers?.length
+        ? msg.senderNumbers
+        : [number(sender)]
+
+    const isOwnerNumber = senderNumbers.some((value) => isOwner(value + '@s.whatsapp.net'))
+
+    if (isOwnerNumber || isAdmin(meta, senderNumbers) || senderNumbers.some((value) => isEliteNumber(value))) {
         return true
     }
 

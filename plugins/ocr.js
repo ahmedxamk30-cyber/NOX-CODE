@@ -3,14 +3,17 @@
 ▛▀▀〔 🔍 ocr.js〕▀▀▜
 
  ➤ name : ocr.js
- ➤ الوظيفه: قراءة النص اللي جوه الصور (عربي/إنجليزي/أي لغة) عن طريق OCR.space
-   │ .ocr               - ريبلاي على صورة: بيجرّب عربي الأول، ولو مفيش نص يجرب إنجليزي
+ ➤ الوظيفه: قراءة النص اللي جوه الصور (عربي/إنجليزي/الاتنين مع بعض)
+   │ .ocr               - ريبلاي على صورة: يقرا عربي وإنجليزي مع بعض
    │ .ocr ara           - عربي بس
    │ .ocr eng           - إنجليزي بس
-   │ .ocr <كود لغة>     - أي لغة OCR.space بيدعمها (fre, ger, spa, ita, por, rus, tur ...)
+   │ .ocr <كود لغة>     - أي لغة tesseract بيدعمها (fra, deu, spa, ita, rus, tur ...)
    │
-   │ محتاج: مفتاح مجاني من https://ocr.space/ocrapi يتحط في .env باسم OCR_SPACE_KEY
-   │ محتاج: Node 18 أو أحدث (fetch / FormData / Blob جوه Node نفسه)
+   │ بيشتغل من غير أي مفتاح: tesseract.js (JavaScript + WASM، مش محتاج build native
+   │ فبيشتغل على Termux). ملفات اللغة بتتنزّل أول مرة وتتخزن في كاش محلي.
+   │ اختياري: لو حطيت OCR_SPACE_KEY في .env، بيستخدمه كخطة بديلة لو tesseract مطلعش نص.
+   │
+   │ محتاج: npm install tesseract.js
 
  👑 by : NØX
 
@@ -23,8 +26,16 @@
 ▙▄▄〔 ⚡ 〕▄▄▟
 */
 
-const API_URL = 'https://api.ocr.space/parse/image'
-const TRY_ORDER = ['ara', 'eng']
+const path = require('path')
+
+const CACHE_DIR = process.env.NOX_OCR_CACHE || path.join(process.cwd(), '.nox-ocr-cache')
+const DEFAULT_LANGS = 'ara+eng'
+const SPACE_URL = 'https://api.ocr.space/parse/image'
+
+const ALIASES = { ar: 'ara', en: 'eng', arz: 'ara' }
+
+let workerPromise = null
+let workerLangs = ''
 
 const bodyOf = (msg) =>
     msg?.message?.conversation ||
@@ -64,13 +75,48 @@ async function downloadImage(sock, msg, image) {
     )
 }
 
-// استدعاء OCR.space وإرجاع النص
-async function readImage(buffer, lang) {
+// ووركر واحد متخزن، بيتعاد بس لو اللغة اتغيرت
+async function getWorker(langs) {
+    const { createWorker } = require('tesseract.js')
+
+    if (!workerPromise || workerLangs !== langs) {
+        if (workerPromise) {
+            try {
+                const old = await workerPromise
+                await old.terminate()
+            } catch {
+                // مفيش حاجة نعملها لو القديم مات
+            }
+        }
+
+        workerLangs = langs
+
+        workerPromise = createWorker(langs.split('+'), 1, {
+            cachePath: CACHE_DIR,
+            logger: () => {}
+        })
+    }
+
+    return workerPromise
+}
+
+// المسار الأساسي: tesseract.js — من غير مفتاح ولا حساب
+async function tesseractRead(buffer, langs) {
+    const worker = await getWorker(langs)
+    const { data } = await worker.recognize(buffer)
+
+    return {
+        text: String(data.text || '').replace(/[ \t]+\n/g, '\n').trim(),
+        confidence: Math.round(data.confidence || 0),
+        engine: 'tesseract'
+    }
+}
+
+// مسار اختياري: OCR.space لو فيه مفتاح في .env
+async function spaceRead(buffer, lang) {
     const key = process.env.OCR_SPACE_KEY
 
-    if (!key) {
-        throw new Error('مفيش مفتاح OCR_SPACE_KEY في .env')
-    }
+    if (!key) return null
 
     const form = new FormData()
     form.append('apikey', key)
@@ -80,31 +126,25 @@ async function readImage(buffer, lang) {
     form.append('scale', 'true')
     form.append('file', new Blob([buffer], { type: 'image/jpeg' }), 'image.jpg')
 
-    const res = await fetch(API_URL, { method: 'POST', body: form })
+    const res = await fetch(SPACE_URL, { method: 'POST', body: form })
 
-    if (!res.ok) {
-        throw new Error('OCR.space رد بـ HTTP ' + res.status)
-    }
+    if (!res.ok) return null
 
     const data = await res.json()
 
-    if (data.IsErroredOnProcessing) {
-        const reason = Array.isArray(data.ErrorMessage)
-            ? data.ErrorMessage.join(' | ')
-            : data.ErrorMessage
+    if (data.IsErroredOnProcessing) return null
 
-        throw new Error(reason || 'الخدمة رفضت الصورة')
-    }
-
-    return (data.ParsedResults || [])
+    const text = (data.ParsedResults || [])
         .map((item) => item.ParsedText || '')
         .join('\n')
         .trim()
+
+    return text ? { text, confidence: null, engine: 'ocr.space' } : null
 }
 
 module.exports = {
     command: 'ocr',
-    description: 'قراءة النص من الصور (OCR)',
+    description: 'قراءة النص من الصور (OCR) من غير أي مفتاح',
     usage: '.ocr [ara|eng|كود لغة]',
     category: 'tools',
 
@@ -124,9 +164,7 @@ module.exports = {
             }
 
             const wanted = (argsOf(msg)[0] || '').toLowerCase()
-            const langs = wanted
-                ? [wanted === 'ar' ? 'ara' : wanted === 'en' ? 'eng' : wanted]
-                : TRY_ORDER
+            const langs = wanted ? (ALIASES[wanted] || wanted) : DEFAULT_LANGS
 
             const buffer = await downloadImage(sock, msg, image)
 
@@ -134,28 +172,58 @@ module.exports = {
                 return send(sock, chat, 'مقدرتش أنزّل الصورة، جرّب تبعتها تاني.', msg)
             }
 
-            let text = ''
+            let result = null
+            let problem = ''
 
-            for (const lang of langs) {
-                text = await readImage(buffer, lang)
-
-                if (text) break
+            try {
+                result = await tesseractRead(buffer, langs)
+            } catch (error) {
+                problem = error.message || String(error)
+                console.error('NOX OCR TESSERACT ERROR:', error)
             }
 
-            if (!text) {
+            // لو tesseract مطلعش نص وفيه مفتاح OCR.space، بنجرب الخطة البديلة
+            if ((!result || !result.text) && process.env.OCR_SPACE_KEY) {
+                try {
+                    result = await spaceRead(buffer, langs.split('+')[0])
+                } catch (error) {
+                    console.error('NOX OCR SPACE ERROR:', error)
+                }
+            }
+
+            if (!result || !result.text) {
                 return send(
                     sock,
                     chat,
-                    'مفيش نص واضح في الصورة. جرّب صورة أوضح أو حدد اللغة: .ocr eng',
+                    'مفيش نص واضح في الصورة.' +
+                        (problem ? '\n(الخطأ: ' + problem + ')' : '') +
+                        '\nجرّب صورة أوضح أو حدد اللغة: .ocr eng',
                     msg
                 )
             }
+
+            let text = result.text
 
             if (text.length > 3500) {
                 text = text.slice(0, 3500) + '\n... (النص طويل واتقص)'
             }
 
-            return send(sock, chat, '📄 النص اللي في الصورة:\n\n' + text, msg)
+            const meta =
+                result.engine === 'tesseract' && result.confidence
+                    ? ' (دقة ' + result.confidence + '%)'
+                    : ''
+
+            const warning =
+                result.engine === 'tesseract' && result.confidence && result.confidence < 40
+                    ? '\n\n⚠ الدقة ضعيفة، غالبًا اللغة غلط أو الصورة مش واضحة. جرّب .ocr ara أو .ocr eng'
+                    : ''
+
+            return send(
+                sock,
+                chat,
+                '📄 النص اللي في الصورة' + meta + ':\n\n' + text + warning,
+                msg
+            )
         } catch (error) {
             console.error('NOX OCR ERROR:', error)
 
